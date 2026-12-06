@@ -55,6 +55,15 @@ core/manual_wal_db.py
 4. **多模块版本一致**：`snapshot.epoch / acl_edition / config_hash` 与 M2、M4、M5、M6 输出完全一致
 5. **原文偏移精确对齐**：当 `status == "ANSWERED"` 时，所有引用均满足 `raw_text[orig_start:orig_end] == raw_excerpt`
 
+### 2.4 作废通告召回隔离与替代号 ACL 投影（问答入口契约）
+
+排故问答 `/api/ask` 与 CLI `ask` 在 M5 裁剪时以本次机务的 `auth_mask.allowed_doc_ids` 为权限边界，满足以下规则：
+
+1. **旧件保留风险提醒角色**：作废/被替代/撤销/草稿/窗外命中片段仍进入 `pruned_bundle.pruned` 与 `answer_sheet.pruned_superseded_notice`，不得在检索前整体滤除。
+2. **作废件不占截断容量、不扭曲现行件召回**：M4 的 `top_k` 仍作用于授权混合候选池；M5 对每条带有效替代链的裁剪记录，若替代版本在授权集内且未进入 `retained`，调用 M4 公开的 `rank_target_chunks` 对该现行件分块重新打分，以 `evidence_source="REPLACEMENT_RECALL"` 的 `RetainedEvidenceItem` 补入 `retained`，并在 M6 引用排序中优先于普通检索存活项。补回的分块数计入 `input_count`，守恒恒等式保持 `len(retained) + len(pruned) == input_count`（此时 `input_count = len(retrieval.hits) + replacement_recall_count`）。
+3. **无权替代号不得进入提示**：替代编号经 ACL 投影后，仅当 `replacement_bulletin_id ∈ auth_mask.allowed_doc_ids` 时才保留在 `PrunedCandidateRecord.replacement_bulletin_id`、`detail`、`active_replacement_map` 与废止提示文案中；否则该字段置 `None`、`replacement_access="DENIED"`，`detail` 与提示改用不含编号的权限拒绝措辞。无替代链时 `replacement_access="NONE"`；未携带权限上下文的 M5 直调保持 `UNSCOPED` 历史行为。
+4. **补回件同样受全部不变量约束**：补回的现行件必须 `status == ACTIVE`、位于授权集、通过原文偏移核验；M7 五项守恒核验不因补召回而放宽。
+
 ## 3. SQLite WAL 持久化表结构
 
 数据库启用 `PRAGMA journal_mode=WAL;`、`PRAGMA foreign_keys=ON;`、`PRAGMA busy_timeout=5000;`：

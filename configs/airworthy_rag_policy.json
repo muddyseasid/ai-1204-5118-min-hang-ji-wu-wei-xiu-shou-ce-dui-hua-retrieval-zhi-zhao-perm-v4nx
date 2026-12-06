@@ -26,7 +26,10 @@
     "allow_draft": false,
     "allow_revoked": false,
     "allow_superseded": false,
-    "strict_effective_window": true
+    "strict_effective_window": true,
+    "replacement_recall_enabled": true,
+    "replacement_recall_max_chains": 6,
+    "replacement_recall_max_chunks_per_chain": 2
   },
   "synthesis": {
     "max_citations_per_answer": 4,

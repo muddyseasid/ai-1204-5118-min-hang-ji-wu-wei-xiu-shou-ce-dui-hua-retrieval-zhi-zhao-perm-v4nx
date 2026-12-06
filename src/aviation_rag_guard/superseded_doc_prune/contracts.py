@@ -16,6 +16,7 @@ class RetainedEvidenceItem:
     hit: HybridHit
     bulletin: BulletinRecord
     validity_verdict: str
+    evidence_source: str = "RETRIEVED"
 
     @property
     def doc_id(self) -> str:
@@ -32,6 +33,7 @@ class RetainedEvidenceItem:
             "effective_from": self.bulletin.effective_from,
             "effective_until": self.bulletin.effective_until,
             "validity_verdict": self.validity_verdict,
+            "evidence_source": self.evidence_source,
             "rrf_score": round(self.hit.rrf_score, 6),
             "chunk_id": self.hit.chunk_id,
             "orig_start": self.hit.chunk.orig_start,
@@ -52,6 +54,7 @@ class PrunedCandidateRecord:
     prune_reason: str
     replacement_bulletin_id: str | None
     detail: str
+    replacement_access: str = "UNSCOPED"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -62,6 +65,7 @@ class PrunedCandidateRecord:
             "status": self.status,
             "prune_reason": self.prune_reason,
             "replacement_bulletin_id": self.replacement_bulletin_id,
+            "replacement_access": self.replacement_access,
             "detail": self.detail,
         }
 
@@ -81,6 +85,7 @@ class PrunedEvidenceBundle:
     superseded_doc_ids: tuple[str, ...]
     active_replacement_map: dict[str, str]
     accounting_conserved: bool
+    replacement_recall_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -93,6 +98,7 @@ class PrunedEvidenceBundle:
             "retained_count": len(self.retained),
             "pruned_count": len(self.pruned),
             "accounting_conserved": self.accounting_conserved,
+            "replacement_recall_count": self.replacement_recall_count,
             "superseded_doc_ids": list(self.superseded_doc_ids),
             "active_replacement_map": dict(sorted(self.active_replacement_map.items())),
             "retained": [item.to_dict() for item in self.retained],

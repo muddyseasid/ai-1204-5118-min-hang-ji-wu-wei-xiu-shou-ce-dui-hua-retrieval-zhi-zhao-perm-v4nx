@@ -123,7 +123,15 @@ class AirworthyRagPipeline:
             top_k=top_k,
             dense_score_overrides=dense_score_overrides,
         )
-        pruned = self.prune_service.prune_bundle(retrieval, snapshot, as_of_utc)
+        pruned = self.prune_service.prune_bundle(
+            retrieval,
+            snapshot,
+            as_of_utc,
+            authorized_doc_ids=auth_mask.allowed_doc_ids,
+            query=rewritten,
+            chunks_by_doc=chunks_by_doc,
+            recall_scorer=self.hybrid_service.rank_target_chunks,
+        )
         raw_by_doc = {rec.bulletin_id: rec.raw_text for rec in snapshot.bulletins}
         sheet = self.synth_service.synthesize(
             query=rewritten,

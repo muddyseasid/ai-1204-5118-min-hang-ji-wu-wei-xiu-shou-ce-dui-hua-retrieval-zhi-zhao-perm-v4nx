@@ -437,6 +437,93 @@ class ManualHybridRanker:
         self._store_cache(cache_key, result)
         return result
 
+    def rank_target_chunks(
+        self,
+        query: RewrittenTroubleshootQuery,
+        doc_ids: Sequence[str],
+        chunks_by_doc: Mapping[str, Sequence[ManualChunkSpan]],
+    ) -> tuple[HybridHit, ...]:
+        """Score and rank chunks of specific authorized docs for replacement recall repair.
+
+        M5 uses this to recover the active replacement version of a hit obsolete
+        bulletin when global top_k truncation squeezed its chunks out of the main
+        retrieval window. The same BM25/dense/RRF formulas and deterministic
+        tie-breaks as :meth:`retrieve` are used; ranking is local to the target
+        document set and no top_k truncation is applied. Callers must only pass
+        doc ids already present in the mechanic's authorized mask.
+        """
+        target_ids: list[str] = []
+        for doc_id in doc_ids:
+            if doc_id and doc_id not in target_ids and chunks_by_doc.get(doc_id):
+                target_ids.append(doc_id)
+        if not target_ids or not query.query_tokens:
+            return ()
+
+        candidate_chunks: list[ManualChunkSpan] = []
+        for doc_id in target_ids:
+            candidate_chunks.extend(chunks_by_doc[doc_id])
+        if not candidate_chunks:
+            return ()
+
+        bm25_raw = compute_bm25_scores(
+            query_tokens=query.query_tokens,
+            chunks=candidate_chunks,
+            k1=self.bm25_k1,
+            b=self.bm25_b,
+        )
+        query_vec = encode_hashed_semantic_vector(query.query_tokens, dim=self.dense_dim)
+        dense_raw: list[float] = []
+        for chunk in candidate_chunks:
+            chunk_vec = encode_hashed_semantic_vector(chunk.tokens, dim=self.dense_dim)
+            dense_raw.append(safe_cosine_similarity(query_vec, chunk_vec))
+
+        bm25_norm = safe_minmax_normalize(bm25_raw)
+        dense_norm = safe_minmax_normalize(dense_raw)
+        bm25_ranks = _rank_positions(bm25_raw, candidate_chunks)
+        dense_ranks = _rank_positions(dense_raw, candidate_chunks)
+
+        rrf_scores: list[float] = []
+        ata_boosts: list[float] = []
+        query_ata_prefix = query.inferred_ata[:5] if query.inferred_ata else None
+        for idx_c, chunk in enumerate(candidate_chunks):
+            rrf_val = (
+                self.bm25_weight / (self.rrf_k + bm25_ranks[idx_c])
+                + self.dense_weight / (self.rrf_k + dense_ranks[idx_c])
+            )
+            has_signal = bm25_raw[idx_c] > 0.0 or dense_raw[idx_c] > 0.05
+            boost = 0.0
+            if has_signal and query.inferred_ata:
+                if chunk.ata_chapter == query.inferred_ata:
+                    boost = self.ata_match_boost / (self.rrf_k + 1.0)
+                elif query_ata_prefix and chunk.ata_chapter.startswith(query_ata_prefix):
+                    boost = (0.5 * self.ata_match_boost) / (self.rrf_k + 1.0)
+            ata_boosts.append(boost)
+            rrf_scores.append(sanitize_finite_score(rrf_val + boost)[0])
+
+        ordered = sorted(
+            range(len(candidate_chunks)),
+            key=lambda i: (-rrf_scores[i], -bm25_raw[i], candidate_chunks[i].doc_id, candidate_chunks[i].chunk_id),
+        )
+        probs = stable_softmax([rrf_scores[i] for i in ordered])
+        return tuple(
+            HybridHit(
+                doc_id=candidate_chunks[i].doc_id,
+                chunk_id=candidate_chunks[i].chunk_id,
+                ata_chapter=candidate_chunks[i].ata_chapter,
+                bm25_raw=bm25_raw[i],
+                bm25_norm=bm25_norm[i],
+                dense_raw=dense_raw[i],
+                dense_norm=dense_norm[i],
+                bm25_rank=bm25_ranks[i],
+                dense_rank=dense_ranks[i],
+                ata_boost=ata_boosts[i],
+                rrf_score=rrf_scores[i],
+                softmax_prob=probs[pos],
+                chunk=candidate_chunks[i],
+            )
+            for pos, i in enumerate(ordered)
+        )
+
     def _store_cache(self, cache_key: str, result: HybridRetrievalResult) -> None:
         self._cache[cache_key] = result
         self._cache.move_to_end(cache_key)

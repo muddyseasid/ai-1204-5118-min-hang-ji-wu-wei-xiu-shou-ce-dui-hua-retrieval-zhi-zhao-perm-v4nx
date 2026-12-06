@@ -42,6 +42,9 @@ DEFAULT_POLICY_CONFIG: dict[str, Any] = {
         "allow_revoked": False,
         "allow_superseded": False,
         "strict_effective_window": True,
+        "replacement_recall_enabled": True,
+        "replacement_recall_max_chains": 6,
+        "replacement_recall_max_chunks_per_chain": 2,
     },
     "synthesis": {
         "max_citations_per_answer": 4,

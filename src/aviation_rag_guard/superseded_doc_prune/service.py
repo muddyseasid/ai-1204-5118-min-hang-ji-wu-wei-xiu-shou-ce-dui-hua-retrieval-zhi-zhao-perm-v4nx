@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from aviation_rag_guard.bulletin_epoch_index.contracts import BulletinRecord, EpochSnapshot
 from aviation_rag_guard.core.manual_wal_db import parse_iso_utc
@@ -14,6 +14,7 @@ from aviation_rag_guard.superseded_doc_prune.validity_pruner import (
     prune_hybrid_candidates,
     resolve_active_replacement,
 )
+from aviation_rag_guard.troubleshoot_rewriter.contracts import ManualChunkSpan, RewrittenTroubleshootQuery
 
 
 class SupersededDocPruneService:
@@ -27,12 +28,21 @@ class SupersededDocPruneService:
         retrieval: HybridRetrievalResult,
         snapshot: EpochSnapshot,
         as_of_utc: str,
+        *,
+        authorized_doc_ids: Sequence[str] | None = None,
+        query: RewrittenTroubleshootQuery | None = None,
+        chunks_by_doc: Mapping[str, Sequence[ManualChunkSpan]] | None = None,
+        recall_scorer: Any | None = None,
     ) -> PrunedEvidenceBundle:
         return prune_hybrid_candidates(
             retrieval=retrieval,
             snapshot=snapshot,
             as_of_utc=as_of_utc,
             pruning_policy=self.pruning_policy,
+            authorized_doc_ids=authorized_doc_ids,
+            query=query,
+            chunks_by_doc=chunks_by_doc,
+            recall_scorer=recall_scorer,
         )
 
     def is_bulletin_effective(

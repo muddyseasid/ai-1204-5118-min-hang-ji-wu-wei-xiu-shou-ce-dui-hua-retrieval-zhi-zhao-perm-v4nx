@@ -46,6 +46,19 @@ class ManualHybridFetchService:
             dense_score_overrides=dense_score_overrides,
         )
 
+    def rank_target_chunks(
+        self,
+        query: RewrittenTroubleshootQuery,
+        doc_ids: Sequence[str],
+        chunks_by_doc: Mapping[str, Sequence[ManualChunkSpan]],
+    ):
+        """Rank chunks of specific authorized docs for M5 replacement recall."""
+        return self._ranker.rank_target_chunks(
+            query=query,
+            doc_ids=doc_ids,
+            chunks_by_doc=chunks_by_doc,
+        )
+
     def get_cache_stats(self) -> RetrievalCacheStats:
         return self._ranker.cache_stats()
 

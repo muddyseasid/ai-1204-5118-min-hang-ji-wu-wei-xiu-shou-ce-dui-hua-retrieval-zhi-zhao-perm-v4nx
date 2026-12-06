@@ -3,17 +3,31 @@
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import replace
 from datetime import datetime
-from typing import Any, Mapping
+from typing import Any, Callable, Collection, Mapping, Sequence
 
 from aviation_rag_guard.bulletin_epoch_index.contracts import BulletinRecord, EpochSnapshot
 from aviation_rag_guard.core.manual_wal_db import parse_iso_utc
-from aviation_rag_guard.manual_hybrid_fetch.contracts import HybridRetrievalResult
+from aviation_rag_guard.manual_hybrid_fetch.contracts import HybridHit, HybridRetrievalResult
 from aviation_rag_guard.superseded_doc_prune.contracts import (
     PrunedCandidateRecord,
     PrunedEvidenceBundle,
     RetainedEvidenceItem,
 )
+from aviation_rag_guard.troubleshoot_rewriter.contracts import ManualChunkSpan, RewrittenTroubleshootQuery
+
+# Replacement-link visibility projected through the mechanic ACL at QA time.
+REPLACEMENT_ACCESS_UNSCOPED = "UNSCOPED"
+REPLACEMENT_ACCESS_AUTHORIZED = "AUTHORIZED"
+REPLACEMENT_ACCESS_DENIED = "DENIED"
+REPLACEMENT_ACCESS_NONE = "NONE"
+
+# Callback supplied by the M4 retrieval facade to score target replacement chunks.
+ReplacementChunkScorer = Callable[
+    [RewrittenTroubleshootQuery, Sequence[str], Mapping[str, Sequence[ManualChunkSpan]]],
+    Sequence[HybridHit],
+]
 
 
 def is_within_effective_window(bulletin: BulletinRecord, as_of_dt: datetime) -> tuple[bool, str]:
@@ -137,13 +151,115 @@ def collect_obsolete_bulletin_ids(
     return tuple(obsolete)
 
 
+def _redact_denied_replacement(record: PrunedCandidateRecord) -> PrunedCandidateRecord:
+    """Project a pruned record through ACL: withhold replacement ids the mechanic cannot read."""
+    return replace(
+        record,
+        replacement_bulletin_id=None,
+        replacement_access=REPLACEMENT_ACCESS_DENIED,
+        detail=(
+            f"bulletin {record.doc_id} is obsolete and its resolved active replacement is "
+            "outside this mechanic's authorized corpus; the replacement identifier is withheld"
+        ),
+    )
+
+
+def _scope_pruned_records(
+    pruned: Sequence[PrunedCandidateRecord],
+    allowed_doc_ids: Collection[str],
+) -> tuple[tuple[PrunedCandidateRecord, ...], dict[str, str]]:
+    """Classify every replacement link by ACL visibility and redact denied identifiers.
+
+    Returns the ACL-safe pruned records and an ``active_replacement_map`` containing
+    only links whose replacement is authorized for the requesting mechanic.
+    """
+    scoped: list[PrunedCandidateRecord] = []
+    visible_map: dict[str, str] = {}
+    for record in pruned:
+        rep_id = record.replacement_bulletin_id
+        if rep_id is None:
+            scoped.append(replace(record, replacement_access=REPLACEMENT_ACCESS_NONE))
+            continue
+        if rep_id in allowed_doc_ids:
+            scoped.append(replace(record, replacement_access=REPLACEMENT_ACCESS_AUTHORIZED))
+            visible_map[record.doc_id] = rep_id
+        else:
+            scoped.append(_redact_denied_replacement(record))
+    return tuple(scoped), visible_map
+
+
+def _recall_authorized_replacements(
+    *,
+    pruned: Sequence[PrunedCandidateRecord],
+    final_retained: Sequence[RetainedEvidenceItem],
+    by_id: Mapping[str, BulletinRecord],
+    allowed_doc_ids: Collection[str],
+    query: RewrittenTroubleshootQuery | None,
+    chunks_by_doc: Mapping[str, Sequence[ManualChunkSpan]] | None,
+    recall_scorer: ReplacementChunkScorer | None,
+    max_chains: int,
+    max_chunks_per_chain: int,
+) -> list[RetainedEvidenceItem]:
+    """Recall the best chunks of authorized current versions behind hit obsolete bulletins.
+
+    Obsolete hits keep their warning role; their replacement chunks are added as
+    ``REPLACEMENT_RECALL`` evidence so top_k truncation of the mixed candidate pool
+    can never distort the current-version recall. Only ACL-authorized, effective
+    replacement docs are fetched, and versions already retained are not duplicated.
+    """
+    if query is None or chunks_by_doc is None or recall_scorer is None:
+        return []
+
+    retained_doc_ids = {item.doc_id for item in final_retained}
+    targets: dict[str, str] = {}
+    for record in pruned:
+        rep_id = record.replacement_bulletin_id
+        if not rep_id or rep_id not in allowed_doc_ids:
+            continue
+        if rep_id in retained_doc_ids or rep_id in targets:
+            continue
+        targets[rep_id] = record.doc_id
+
+    recalled: list[RetainedEvidenceItem] = []
+    for rep_id in sorted(targets):
+        if len({item.doc_id for item in recalled}) >= max_chains:
+            break
+        rep_rec = by_id.get(rep_id)
+        if rep_rec is None or rep_rec.status != "ACTIVE":
+            continue
+        scored_hits = tuple(recall_scorer(query, [rep_id], chunks_by_doc))
+        for hit in scored_hits[: max(1, max_chunks_per_chain)]:
+            recalled.append(
+                RetainedEvidenceItem(
+                    hit=hit,
+                    bulletin=rep_rec,
+                    validity_verdict="ACTIVE_EFFECTIVE",
+                    evidence_source="REPLACEMENT_RECALL",
+                )
+            )
+    return recalled
+
+
 def prune_hybrid_candidates(
     retrieval: HybridRetrievalResult,
     snapshot: EpochSnapshot,
     as_of_utc: str,
     pruning_policy: Mapping[str, Any] | None = None,
+    *,
+    authorized_doc_ids: Collection[str] | None = None,
+    query: RewrittenTroubleshootQuery | None = None,
+    chunks_by_doc: Mapping[str, Sequence[ManualChunkSpan]] | None = None,
+    recall_scorer: ReplacementChunkScorer | None = None,
 ) -> PrunedEvidenceBundle:
-    """Filter out all superseded, revoked, draft, and out-of-window retrieved chunks."""
+    """Filter out obsolete candidates and repair recall via ACL-checked replacements.
+
+    Without ``authorized_doc_ids`` the function preserves the historical pure
+    validity-pruning behavior (no ACL projection, no replacement recall) so M5
+    unit-level callers remain hermetic. When the QA entry supplies the mechanic
+    mask, replacement identifiers the mechanic cannot read are redacted from the
+    bundle and authorized current versions squeezed out by top_k are backfilled.
+    """
+    policy = pruning_policy or {}
     if retrieval.epoch != snapshot.epoch or retrieval.config_hash != snapshot.config_hash:
         raise ValueError(
             f"Stale retrieval epoch/config_hash ({retrieval.epoch}/{retrieval.config_hash[:8]}) "
@@ -170,6 +286,7 @@ def prune_hybrid_candidates(
                     prune_reason="MISSING_FROM_EPOCH_SNAPSHOT",
                     replacement_bulletin_id=None,
                     detail=f"doc_id {hit.doc_id} does not exist in epoch {snapshot.epoch}",
+                    replacement_access=REPLACEMENT_ACCESS_NONE,
                 )
             )
             continue
@@ -194,6 +311,9 @@ def prune_hybrid_candidates(
                     prune_reason=verdict,
                     replacement_bulletin_id=replacement,
                     detail=detail,
+                    replacement_access=(
+                        REPLACEMENT_ACCESS_UNSCOPED if replacement else REPLACEMENT_ACCESS_NONE
+                    ),
                 )
             )
 
@@ -222,13 +342,47 @@ def prune_hybrid_candidates(
                     prune_reason="LOWER_REVISION_IN_FAMILY",
                     replacement_bulletin_id=rep_id,
                     detail=f"dropped revision {item.bulletin.revision_no} in favor of {rep_id}",
+                    replacement_access=REPLACEMENT_ACCESS_UNSCOPED,
                 )
             )
         else:
             final_retained.append(item)
 
-    obsolete_ids = tuple(sorted({rec.doc_id for rec in pruned}))
-    conserved = (len(final_retained) + len(pruned)) == len(retrieval.hits)
+    # Mechanic-scoped projection: redact replacement ids outside the ACL mask and
+    # backfill authorized current versions lost to mixed-pool top_k truncation.
+    recall_enabled = bool(policy.get("replacement_recall_enabled", True))
+    max_chains = max(1, int(policy.get("replacement_recall_max_chains", 6)))
+    max_chunks_per_chain = max(1, int(policy.get("replacement_recall_max_chunks_per_chain", 2)))
+
+    replacement_recall_count = 0
+    if authorized_doc_ids is None:
+        output_pruned: tuple[PrunedCandidateRecord, ...] = tuple(pruned)
+        output_replacement_map = dict(replacement_map)
+        input_count = len(retrieval.hits)
+    else:
+        allowed_set = set(authorized_doc_ids)
+        output_pruned, output_replacement_map = _scope_pruned_records(pruned, allowed_set)
+        recalled_items: list[RetainedEvidenceItem] = []
+        if recall_enabled:
+            recalled_items = _recall_authorized_replacements(
+                pruned=pruned,
+                final_retained=final_retained,
+                by_id=by_id,
+                allowed_doc_ids=allowed_set,
+                query=query,
+                chunks_by_doc=chunks_by_doc,
+                recall_scorer=recall_scorer,
+                max_chains=max_chains,
+                max_chunks_per_chain=max_chunks_per_chain,
+            )
+        final_retained.extend(recalled_items)
+        replacement_recall_count = len(recalled_items)
+        # Recalled chunks are additional candidates admitted after truncation; they
+        # enter retained accounting so retained+pruned == input_count stays exact.
+        input_count = len(retrieval.hits) + replacement_recall_count
+
+    obsolete_ids = tuple(sorted({rec.doc_id for rec in output_pruned}))
+    conserved = (len(final_retained) + len(output_pruned)) == input_count
 
     return PrunedEvidenceBundle(
         mechanic_id=retrieval.mechanic_id,
@@ -236,10 +390,11 @@ def prune_hybrid_candidates(
         epoch=snapshot.epoch,
         acl_edition=snapshot.acl_edition,
         config_hash=snapshot.config_hash,
-        input_count=len(retrieval.hits),
+        input_count=input_count,
         retained=tuple(final_retained),
-        pruned=tuple(pruned),
+        pruned=output_pruned,
         superseded_doc_ids=obsolete_ids,
-        active_replacement_map=replacement_map,
+        active_replacement_map=output_replacement_map,
         accounting_conserved=conserved,
+        replacement_recall_count=replacement_recall_count,
     )

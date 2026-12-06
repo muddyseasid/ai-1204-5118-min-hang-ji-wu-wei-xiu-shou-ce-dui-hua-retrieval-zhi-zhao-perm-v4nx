@@ -10,7 +10,7 @@
 - `license_acl_precheck`（M2）：机型签注、执照类别（A1/B1.1/B2）、密级与航站范围前置过滤，严格保证拼批与单条执行结果一致、零跨机务泄漏。
 - `bulletin_epoch_index`（M3）：SQLite WAL 适航通告修订链管理、乐观锁并发防写丢、生效时间窗冲突拦截与规范化配置哈希 `config_hash` 传播。
 - `manual_hybrid_fetch`（M4）：仅在授权文档集内执行 BM25 + 语义向量 RRF 秩融合检索，具备非有限值防护、空授权集安全返回与随 `config_hash` 自动失效的检索缓存。
-- `superseded_doc_prune`（M5）：按查询时点 `as_of_utc` 剔除已作废、被替代、撤销、草稿及窗外通告，并沿替代链解析现行有效替代版本。
+- `superseded_doc_prune`（M5）：按查询时点 `as_of_utc` 剔除已作废、被替代、撤销、草稿及窗外通告，并沿替代链解析现行有效替代版本；问答入口下作废命中保留废止风险提示，被 `top_k` 挤出的**有权现行替代件**沿链补召回（`REPLACEMENT_RECALL`，不占原始截断容量、守恒式仍成立），而**无权查阅的替代通告编号**在裁剪记录、替代映射与废止提示中一律脱敏。
 - `grounded_cite_synth`（M6）：逐句核验原文切片偏移并合成可溯源排故答复单；无授权或仅命中废止条目时显式拒答。
 - `airworthy_qa_ledger`（M7）：SQLite WAL 审计台账持久化、原子 JSON 合规报告导出与五项安全守恒核验。
 

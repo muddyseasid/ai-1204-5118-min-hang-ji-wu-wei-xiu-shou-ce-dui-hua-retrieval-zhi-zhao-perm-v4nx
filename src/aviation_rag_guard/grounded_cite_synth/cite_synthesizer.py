@@ -61,21 +61,63 @@ def _select_best_sentence(
 
 
 def _build_pruned_notices(pruned_bundle: PrunedEvidenceBundle) -> tuple[str, ...]:
+    """Build user-facing obsolescence warnings.
+
+    Replacement identifiers are only rendered when the prune stage confirmed the
+    replacement is inside the requesting mechanic's authorized corpus; denied
+    chains keep the warning but never disclose the restricted bulletin number.
+    """
     notices: list[str] = []
     seen: set[str] = set()
     for dropped in pruned_bundle.pruned:
         if dropped.doc_id in seen:
             continue
         seen.add(dropped.doc_id)
-        if dropped.replacement_bulletin_id:
+        reason = dropped.prune_reason
+        access = dropped.replacement_access
+
+        if access == "DENIED":
             notices.append(
-                f"已过滤作废/失效条目 {dropped.doc_id}（原因：{dropped.prune_reason}，现行替代版本：{dropped.replacement_bulletin_id}）"
+                f"废止提示：查询命中的作废/失效通告 {dropped.doc_id}（原因：{reason}）"
+                "已拦截，严禁依据旧件操作；其现行替代版本超出您的执照类别、密级或航站授权范围，"
+                "替代通告编号与正文不予展示，请联系有权限的适航管理员核对。"
+            )
+            continue
+
+        if dropped.replacement_bulletin_id and access == "AUTHORIZED":
+            notices.append(
+                f"废止提示：查询命中的作废/失效通告 {dropped.doc_id}（原因：{reason}）已拦截，"
+                f"不得据其生成排故建议；其现行有效替代版本 {dropped.replacement_bulletin_id} "
+                "在您的授权文档集内，本答复已以现行件为准并补全可溯源依据。"
+            )
+            continue
+
+        if dropped.replacement_bulletin_id:
+            # Legacy unscoped bundle (M5 unit-level callers without a mechanic mask).
+            notices.append(
+                f"已过滤作废/失效条目 {dropped.doc_id}（原因：{reason}，"
+                f"现行替代版本：{dropped.replacement_bulletin_id}）"
             )
         else:
             notices.append(
-                f"已过滤作废/失效条目 {dropped.doc_id}（原因：{dropped.prune_reason}，当前无有效现行替代正文）"
+                f"已过滤作废/失效条目 {dropped.doc_id}（原因：{reason}，当前无有效现行替代正文）"
             )
     return tuple(notices)
+
+
+def _citation_candidate_items(pruned_bundle: PrunedEvidenceBundle) -> tuple[RetainedEvidenceItem, ...]:
+    """Order evidence so replacement-recall repairs are cited before ordinary survivors.
+
+    Python's sort is stable, so within each provenance group the original retrieval
+    rank order is preserved. Recall items are the authorized current successors of
+    matched obsolete hits and must win the per-answer citation cap.
+    """
+    return tuple(
+        sorted(
+            pruned_bundle.retained,
+            key=lambda item: 0 if item.evidence_source == "REPLACEMENT_RECALL" else 1,
+        )
+    )
 
 
 def synthesize_grounded_sheet(
@@ -114,8 +156,13 @@ def synthesize_grounded_sheet(
     citations: list[VerifiedCitation] = []
     steps: list[GroundedStepClaim] = []
     used_spans: set[tuple[str, int, int]] = set()
+    recall_chunk_ids = {
+        item.hit.chunk_id
+        for item in pruned_bundle.retained
+        if item.evidence_source == "REPLACEMENT_RECALL"
+    }
 
-    for item in pruned_bundle.retained:
+    for item in _citation_candidate_items(pruned_bundle):
         if len(citations) >= max_citations:
             break
         if item.hit.rrf_score < min_score:
@@ -206,6 +253,15 @@ def synthesize_grounded_sheet(
     summary_lines = [
         f"已依据现行有效授权手册（{cited_labels}）生成 {len(steps)} 条可溯源排故核验项。"
     ]
+    recalled_citations = [c for c in citations if c.chunk_id in recall_chunk_ids]
+    if recalled_citations:
+        recall_labels = "、".join(
+            f"{c.doc_id}(R{c.revision_no})" for c in recalled_citations
+        )
+        summary_lines.append(
+            f"查询命中作废通告后，已沿替代链补全 {len(recalled_citations)} 项有权现行版本依据"
+            f"（{recall_labels}），现行件召回未被作废条目截断挤占；废止提示仍保留。"
+        )
     if notices:
         summary_lines.append(f"本次已自动拦截 {len(notices)} 项作废/失效通告。")
     summary_text = " ".join(summary_lines)
